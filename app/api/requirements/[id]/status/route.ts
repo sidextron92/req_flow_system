@@ -33,6 +33,7 @@ const TERMINAL_STATUSES = new Set([
   "CANNOT_BE_DONE",
   "AUTO_CLOSED",
   "AUTO_COMPLETED",
+  "CDL_REJECTED",
 ]);
 
 export async function PATCH(

@@ -36,7 +36,31 @@ export async function GET(req: NextRequest) {
 // POST /api/requirements
 // multipart/form-data with fields + image files
 export async function POST(req: NextRequest) {
-  const formData = await req.formData();
+  const requestId = req.headers.get("x-reqflow-request-id") ?? crypto.randomUUID();
+  const startedAt = Date.now();
+  const log = (event: string, details: Record<string, unknown> = {}) => {
+    console.info("[requirements:create]", JSON.stringify({ requestId, event, ...details }));
+  };
+
+  log("request_received", {
+    contentLength: req.headers.get("content-length"),
+    userAgent: req.headers.get("user-agent"),
+  });
+
+  let formData: FormData;
+  try {
+    formData = await req.formData();
+  } catch (error) {
+    console.error("[requirements:create]", JSON.stringify({
+      requestId,
+      event: "form_parse_failed",
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    return NextResponse.json(
+      { error: `The upload was interrupted before it reached the server. Reference: ${requestId}` },
+      { status: 400 }
+    );
+  }
 
   const userId      = formData.get("userId") as string;
   const typeRaw     = formData.get("type") as string;   // UI value e.g. "New Label"
@@ -48,6 +72,22 @@ export async function POST(req: NextRequest) {
   const expiryDate  = formData.get("expiryDate") as string | null;
   const remarks     = formData.get("remarks") as string | null;
   const isGeneric   = formData.get("isGeneric") === "true";
+  const expectedImageCountRaw = formData.get("clientImageCount");
+  const expectedNotesLengthRaw = formData.get("clientNotesLength");
+  const expectedImageCount = expectedImageCountRaw === null ? null : Number(expectedImageCountRaw);
+  const expectedNotesLength = expectedNotesLengthRaw === null ? null : Number(expectedNotesLengthRaw);
+  const imageFiles = formData.getAll("images") as File[];
+
+  log("form_parsed", {
+    userId,
+    type: typeRaw,
+    imageCount: imageFiles.length,
+    expectedImageCount,
+    notesLength: notesRaw?.length ?? 0,
+    expectedNotesLength,
+    imageSizes: imageFiles.map((file) => file.size),
+    imageTypes: imageFiles.map((file) => file.type),
+  });
 
   // Products — sent as JSON string
   const productsRaw = formData.get("products") as string | null;
@@ -56,6 +96,24 @@ export async function POST(req: NextRequest) {
 
   if (!userId || !typeRaw) {
     return NextResponse.json({ error: "userId and type are required" }, { status: 400 });
+  }
+
+  if (
+    (expectedImageCount !== null && Number.isInteger(expectedImageCount) && expectedImageCount !== imageFiles.length) ||
+    (expectedNotesLength !== null && Number.isInteger(expectedNotesLength) && expectedNotesLength !== (notesRaw?.length ?? 0))
+  ) {
+    console.error("[requirements:create]", JSON.stringify({
+      requestId,
+      event: "incomplete_form_data",
+      expectedImageCount,
+      receivedImageCount: imageFiles.length,
+      expectedNotesLength,
+      receivedNotesLength: notesRaw?.length ?? 0,
+    }));
+    return NextResponse.json(
+      { error: `The upload was incomplete. Check your connection and retry. Reference: ${requestId}` },
+      { status: 400 }
+    );
   }
 
   // Map UI type → DB enum
@@ -68,8 +126,29 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const { data: creator, error: creatorError } = await supabaseAdmin.from("users")
+    .select("role").eq("id", userId).single();
+  if (creatorError) return NextResponse.json({ error: creatorError.message }, { status: creatorError.code === "PGRST116" ? 404 : 500 });
+  if (creator.role === "bijnisTrader") {
+    const hasNotes = typeof notesRaw === "string" && notesRaw.trim().length > 0;
+    const hasImage = imageFiles.some(file => file instanceof File && file.size > 0 && EXTRACTION_IMAGE_TYPES.has(file.type));
+    let hasProductImage = false;
+    if (type === "RESTOCK") {
+      try {
+        const raw = formData.get("productImages");
+        const productImages = typeof raw === "string" ? JSON.parse(raw) : null;
+        hasProductImage = products.some(product => product.product_id && typeof productImages?.[product.product_id] === "string" && /^https?:\/\//i.test(productImages[product.product_id]));
+      } catch { /* Malformed image metadata cannot satisfy the submission requirement. */ }
+    }
+    const hasRemarks = type === "RESTOCK" && typeof remarks === "string" && remarks.trim().length > 0;
+    if (!hasNotes && !hasImage && !hasProductImage && !hasRemarks) {
+      return NextResponse.json({ error: type === "RESTOCK"
+        ? "Please add remarks or select a product with an image before submitting."
+        : "Please add notes or at least one image before submitting." }, { status: 400 });
+    }
+  }
+
   // ── Upload images to Supabase Storage (parallel) ───────────
-  const imageFiles = formData.getAll("images") as File[];
   const attachments: { url: string; file_name: string; storage_path: string }[] = [];
 
   if (imageFiles.some((file) => !EXTRACTION_IMAGE_TYPES.has(file.type))) {
@@ -101,6 +180,11 @@ export async function POST(req: NextRequest) {
 
   for (const result of imageUploadResults) {
     if ("error" in result) {
+      console.error("[requirements:create]", JSON.stringify({
+        requestId,
+        event: "image_upload_failed",
+        error: result.error,
+      }));
       return NextResponse.json({ error: `Image upload failed: ${result.error}` }, { status: 500 });
     }
     attachments.push(result.attachment);
@@ -181,6 +265,11 @@ export async function POST(req: NextRequest) {
     .single();
 
   if (reqError) {
+    console.error("[requirements:create]", JSON.stringify({
+      requestId,
+      event: "requirement_insert_failed",
+      error: reqError.message,
+    }));
     return NextResponse.json({ error: reqError.message }, { status: 500 });
   }
 
@@ -200,14 +289,27 @@ export async function POST(req: NextRequest) {
       .insert(rows);
 
     if (prodError) {
+      console.error("[requirements:create]", JSON.stringify({
+        requestId,
+        event: "products_insert_failed",
+        requirementId,
+        error: prodError.message,
+      }));
       return NextResponse.json({ error: prodError.message }, { status: 500 });
     }
   }
+
+  log("completed", {
+    requirementId,
+    attachmentCount: attachments.length,
+    durationMs: Date.now() - startedAt,
+  });
 
   return NextResponse.json(
     {
       data: {
         id:            requirementId,
+        request_id:    requestId,
         // Image paths are plain strings; voice path is prefixed with "audio:"
         storage_paths: attachments.map((a) => a.storage_path),
       },

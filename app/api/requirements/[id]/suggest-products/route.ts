@@ -52,7 +52,7 @@ export async function POST(
   // Fetch requirement details for the notification + count update
   const { data: reqData, error: reqErr } = await supabaseAdmin
     .from("requirements")
-    .select("created_by, label_name, category_name")
+    .select("created_by, label_name, category_name, status")
     .eq("id", requirementId)
     .single();
 
@@ -61,6 +61,11 @@ export async function POST(
       { error: reqErr?.message ?? "Requirement not found" },
       { status: 404 }
     );
+  }
+
+  const { data: actor } = await supabaseAdmin.from("users").select("role").eq("id", userId).single();
+  if (actor?.role !== "bijnisBuyer" || !["OPEN", "IN_PROCESS", "REVIEW_FOR_COMPLETION"].includes(reqData.status)) {
+    return NextResponse.json({ error: "Products can only be suggested by supply after approval" }, { status: 403 });
   }
 
   // Upsert each product

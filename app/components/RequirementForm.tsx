@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { toDBType } from "@/lib/requirement-type.map";
+import { todayInIndia } from "@/lib/date";
 import ExtractionReview from "./ExtractionReview";
 
 const REQUIREMENT_TYPES = ["Restock", "New Label", "New Variety"] as const;
@@ -10,6 +11,7 @@ const EXTRACTION_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp",
 interface RequirementFormProps {
   isOpen: boolean;
   userId: number;
+  userRole: string | null;
   onClose: () => void;
   onSubmitSuccess: () => void;
 }
@@ -79,6 +81,7 @@ function formatDuration(sec: number): string {
 export default function RequirementForm({
   isOpen,
   userId,
+  userRole,
   onClose,
   onSubmitSuccess,
 }: RequirementFormProps) {
@@ -119,6 +122,9 @@ export default function RequirementForm({
   const recordingSecondsRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
+  const missingTraderContext = userRole === "bijnisTrader" && (type === "Restock"
+    ? !remarks.trim() && !selectedProducts.some(product => product.image?.split(",")[0]?.trim())
+    : !notes.trim() && images.length === 0);
 
   // Check mic support client-side
   useEffect(() => {
@@ -302,6 +308,10 @@ export default function RequirementForm({
   async function handleSubmit(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     setSubmitError(null);
+    if (missingTraderContext) {
+      setSubmitError(type === "Restock" ? "Please add remarks or select a product with an image before submitting." : "Please add notes or at least one image before submitting.");
+      return;
+    }
 
     if (type === "Restock") {
       await handleRestockSubmit();
@@ -314,6 +324,10 @@ export default function RequirementForm({
   async function handleRestockSubmit() {
     if (!expiryDate) {
       setSubmitError("Please select an expected delivery date.");
+      return;
+    }
+    if (expiryDate < todayInIndia()) {
+      setSubmitError("Expected delivery date must be today or later.");
       return;
     }
     if (!selectedBrand) {
@@ -377,7 +391,7 @@ export default function RequirementForm({
 
       requirementId = json.data.id;
 
-      // Finalize: run assignment and set OPEN
+      // RESTOCK finalization validates catalog selections and releases directly to supply.
       const bijnisBuyerId = selectedProducts.find((p) => p.bijnis_buyer_id)?.bijnis_buyer_id ?? null;
 
       const patchRes = await fetch(`/api/requirements/${requirementId}`, {
@@ -417,11 +431,16 @@ export default function RequirementForm({
     setIsSubmitting(true);
     let requirementId: string;
     let storagePaths: string[];
+    const requestId = typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
     try {
       const formData = new FormData();
       formData.append("userId", String(userId));
       formData.append("type", type);
+      formData.append("clientImageCount", String(images.length));
+      formData.append("clientNotesLength", String(notes.length));
       formData.append("notes", notes);
       formData.append("isGeneric", String(isGeneric));
 
@@ -439,21 +458,37 @@ export default function RequirementForm({
 
       const res = await fetch("/api/requirements", {
         method: "POST",
+        headers: { "X-ReqFlow-Request-ID": requestId },
         body: formData,
       });
 
-      const json = await res.json();
+      const responseText = await res.text();
+      let json: { error?: string; data?: { id?: string; storage_paths?: string[] } } = {};
+      try {
+        json = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        // Vercel may return an HTML response for edge-level failures such as oversized requests.
+      }
 
       if (!res.ok) {
-        setSubmitError(json.error ?? "Submission failed. Please try again.");
+        setSubmitError(json.error ?? `Upload failed (${res.status}). Reference: ${requestId}`);
+        return;
+      }
+
+      if (!json.data?.id) {
+        setSubmitError(`Server returned an invalid response. Reference: ${requestId}`);
         return;
       }
 
       requirementId = json.data.id;
       storagePaths  = json.data.storage_paths ?? [];
       onSubmitSuccess();
-    } catch {
-      setSubmitError("Network error — please try again.");
+    } catch (error) {
+      console.error("Requirement upload failed", { requestId, error });
+      const reason = navigator.onLine
+        ? "The server could not be reached. Please retry."
+        : "Your device is offline. Reconnect and retry.";
+      setSubmitError(`${reason} Reference: ${requestId}`);
       return;
     } finally {
       setIsSubmitting(false);
@@ -593,6 +628,7 @@ export default function RequirementForm({
                 <input
                   type="date"
                   value={expiryDate}
+                  min={todayInIndia()}
                   onChange={(e) => setExpiryDate(e.target.value)}
                   required={isRestock}
                   disabled={isSubmitting}
@@ -907,9 +943,14 @@ export default function RequirementForm({
           )}
 
           {/* Submit */}
+          {type && missingTraderContext && (
+            <p className="text-xs text-amber-700" role="status">
+              {type === "Restock" ? "Add remarks or select a product with an image to submit." : "Add notes or at least one image to submit. Voice transcription can be used for notes."}
+            </p>
+          )}
           <button
             type="submit"
-            disabled={isSubmitting || isExtracting || isRecording || isTranscribing || !type}
+            disabled={isSubmitting || isExtracting || isRecording || isTranscribing || !type || missingTraderContext}
             className="w-full bg-green-600 hover:bg-green-700 active:bg-green-800 text-white font-semibold text-base py-4 rounded-2xl transition-colors shadow-sm mt-1 disabled:opacity-60 disabled:cursor-not-allowed flex items-center justify-center gap-2"
           >
             {(isSubmitting || isExtracting) ? (

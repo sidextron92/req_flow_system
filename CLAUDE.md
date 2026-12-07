@@ -7,8 +7,11 @@ Darkstore requirement management app. Darkstore managers capture three types of 
 - **NEW_VARIETY** — add new variants of an existing brand, or create a generic variety requirement not tied to a brand
 
 Core workflow:
-- **NEW_LABEL / NEW_VARIETY** — Manager fills a form (images + voice note) → AI extracts structured data → **category confidence check** (if < 90%, chat prompts user to confirm/correct category with AI-suggested pills) → chat loop fills any remaining gaps → fuzzy match against brand/product catalog → saved to DB as OPEN. NEW_VARIETY additionally supports a **Generic requirement** checkbox that makes the label optional and uses category-default assignment.
-- **RESTOCK** — Manager selects label via fuzzy-search bottom sheet → selects products from that brand's catalog (2×2 image grid, multi-select) → picks expected delivery date → optionally adds remarks via voice note → **no AI extraction** → saved to DB as OPEN with assignment resolved from catalog IDs.
+- **NEW_LABEL / NEW_VARIETY** — Manager fills a form → AI extraction → category confidence check (< 90%) → missing-fields chat → fuzzy catalog matching → `PENDING_CDL_REVIEW`. NEW_VARIETY supports a **Generic requirement** checkbox that makes the label optional.
+- **RESTOCK** — Manager selects label and catalog products, delivery date and remarks → **no AI extraction or CDL review** → final submission validates catalog data and releases directly to `OPEN` with supply assignment. Reopened RESTOCK clones follow the same direct-release path.
+- **CDL gate (NEW_LABEL / NEW_VARIETY only)** — A `bijnisBuyer` with `users."isCDL" = true` reviews/cleans the requirement. Approval moves it to `OPEN` and resolves supply assignment from the approved catalog data; rejection moves it to terminal `CDL_REJECTED` with a reason. There is no CDL clarification/resubmission workflow. Individual and bulk CDL review reject RESTOCK.
+- **Routing** — For NEW_LABEL / NEW_VARIETY, creator's `users.darkstore_id` = mapping `warehouse_id`; requirement category → `categories.supercategory_id`; warehouse × supercategory → `cdl_assignments.cdl_user_id`. Missing/ineligible mappings remain pending and unallocated. Reopened clones of these types also pass through this gate; RESTOCK never depends on CDL mappings.
+- **Trader minimum context** — A `bijnisTrader` cannot submit without non-whitespace notes or an image. For RESTOCK, remarks or an attached selected catalog product image satisfy the rule. Voice transcription counts as text; an audio-only attachment does not. Enforced in the form and creation API.
 
 ## Stack
 - **Next.js 16.2** App Router, TypeScript, Tailwind CSS v4
@@ -24,6 +27,7 @@ Core workflow:
 npm run dev    # Start dev server (localhost:3000)
 npm run build  # Production build
 npm run lint   # ESLint
+node --test lib/__tests__/audio.test.mjs # Audio checks (Node 22.18+ / 24+)
 ```
 
 ## Key files
@@ -33,12 +37,28 @@ npm run lint   # ESLint
 | `app/requirements/[id]/page.tsx` | Detail: view/edit fields, comments, attachments |
 | `app/components/RequirementForm.tsx` | Modal: type select, image upload, voice record. For RESTOCK: date picker, brand search bottom sheet, product selection bottom sheet (2×2 grid), remarks |
 | `app/components/ExtractionReview.tsx` | AI review: edit JSON, category confidence check (pills), chat to fill gaps, fuzzy match |
+| `app/components/CDLReview.tsx` | Assigned CDL's pending-review editor; approve/reject, Generic toggle, scoped categories, remarks, products and attachments |
+| `app/components/ReviewAttachments.tsx` | Existing/new review attachments; upload through the chat bucket, append on approval |
+| `app/components/ReviewAttachmentViewer.tsx` | In-app attachment viewer: image zoom/pan/swipe, PDF/audio preview, download, focus/scroll management |
+| `app/components/VoiceRemarksRecorder.tsx` | CDL recording, WAV normalization, playback, transcription/retry; appends to remarks |
+| `app/components/EditorIcon.tsx` | Shared lightweight SVG icons for editor controls |
+| `lib/cdl.ts` | Transactional RPC wrapper, warehouse-scoped CDL category options, review notifications |
+| `lib/cdl-bulk.ts` | Bulk request validation and bounded-concurrency review orchestration with per-requirement results |
+| `app/api/requirements/bulk-review/route.ts` | Bulk APPROVE/REJECT endpoint, max 25 unique IDs, mandatory action, partial processing |
+| `lib/audio.ts` | Browser decode and mono PCM16 WAV encoding (up to 16 kHz) |
+| `lib/transcribe.ts` | Audio-container detection and Deepgram transcription with typed, actionable errors |
+| `lib/date.ts` | India-calendar date helper shared by review client/API |
 | `lib/ai.config.ts` | Model choice + system prompts per requirement type; exports `CATEGORY_LIST` and `CATEGORY_NAMES` |
 | `lib/ai.service.ts` | Extraction logic (Anthropic + Gemini) |
 | `lib/supabase.ts` | `supabase` (browser/anon) + `supabaseAdmin` (service role) |
 | `lib/extraction-validation.ts` | Required fields per type; drives chat prompts |
 | `lib/requirement-type.map.ts` | UI label ↔ DB enum mapping |
-| `supabase/schema.sql` | Full DB schema — run once in Supabase SQL editor |
+| `supabase/schema.sql` | Canonical fresh-database snapshot including the final CDL workflow and cron functions; not an existing-DB migration |
+| `supabase/cdl-migration.sql` | Incremental CDL rollout migration for existing databases |
+| `supabase/cdl-editor-update.sql` | Final review RPC update; apply after the rollout migration |
+| `supabase/restock-direct-release.sql` | Latest incremental policy update: direct RESTOCK submit/reopen, shared supply resolver, release-based auto-close; apply last |
+| `supabase/CDL-SETUP.md` | Rollout, mapping import, testing and deployment instructions |
+| `supabase/tests/cdl-workflow.mjs` | Isolated PGlite workflow/permissions/editor/cron integration checks |
 | `lib/push.service.ts` | Web Push sender — `sendPushNotification(userId, payload)`; fetches subscription, sends, cleans up 410s |
 | `app/components/PushPermissionPrompt.tsx` | First-visit banner (2s delay) prompting user to enable push notifications |
 | `app/settings/page.tsx` | Settings page at `/settings?userId=<id>` — shows subscription status, device info, resubscribe |
@@ -47,7 +67,7 @@ npm run lint   # ESLint
 | `app/api/trading-products/route.ts` | POST — Proxies to Bijnis trading API v2 (`/g/ss/retool/trading/trading-session-rm-variant-list-v2`) with `Token-X` auth; parses `stockBlockingLiveOn` into an ISO timestamp; returns `{ data: products[], resultCount }` |
 | `app/api/requirements/[id]/suggest-products/route.ts` | POST — Upserts selected trading products into `mapped_products`; recalculates `products_suggested_count`; notifies creator via push |
 | `app/requirements/[id]/suggest-products/page.tsx` | Suggest Products page — trading product grid with search, pagination, selection, sticky CTA |
-| `app/api/requirements/[id]/reopen/route.ts` | POST — Creator reopens a closed requirement (`INCOMPLETE`, `CANNOT_BE_DONE`, `AUTO_CLOSED`). `AUTO_COMPLETED` is **not** reopenable. Clones the row, copies products + attachments, asks for new `expiry_date`, re-runs assignment, and starts at `OPEN` |
+| `app/api/requirements/[id]/reopen/route.ts` | Creator-only atomic clone with a new date; RESTOCK clones release to OPEN, other types enter CDL review |
 | `app/requirements/[id]/page.tsx` | `ReopenSheet` bottom-sheet component; `Re-Opened` badge on header when `parent_requirement_id` is set |
 | `vercel.json` | Cron schedule config — daily at 02:00 UTC → `/api/cron/auto-complete` |
 | `app/api/cron/auto-complete/route.ts` | Daily cron — finds requirements that transitioned to `AUTO_COMPLETED` in last 25h and sends push notification to creator |
@@ -56,20 +76,25 @@ npm run lint   # ESLint
 | Route | Method | What it does |
 |-------|--------|-------------|
 | `/api/requirements` | GET | List requirements for a user |
-| `/api/requirements` | POST | Create requirement + upload files + run AI extraction |
-| `/api/requirements/assigned` | GET | Requirements assigned to a user (excludes DRAFT only; COMPLETED included); includes creator name + darkstore_name; also returns `comment_log` |
-| `/api/requirements/[id]` | GET | Single requirement with products |
-| `/api/requirements/[id]` | PATCH | Save final extraction → status OPEN |
+| `/api/requirements` | POST | Validate trader context, upload files, create DRAFT; AI extraction is a separate request |
+| `/api/requirements/[id]/extract` | POST | Initial AI extraction after files have been saved |
+| `/api/requirements/assigned` | GET | Supply assignments plus pending CDL assignments for eligible buyers; creator info and comment_log included |
+| `/api/requirements/[id]` | GET | Requirement, products, mapped products, audit history and assigned cdl_name |
+| `/api/requirements/[id]` | PATCH | Creator-only DRAFT finalization through SUBMIT RPC → OPEN + supply assignment for RESTOCK, otherwise PENDING_CDL_REVIEW |
+| `/api/requirements/[id]/review` | GET | Review eligibility and categories within the CDL's mapped supercategories for the creator's warehouse |
+| `/api/requirements/[id]/review` | POST | APPROVE or REJECT; verifies scope and attachment URLs, calls transactional review RPC |
+| `/api/requirements/bulk-review` | POST | Mandatory `cdlId`, `requirementIds[]`, `action`; shared `reason` required for REJECT. Reviews up to 25 unique requirements independently using saved fields; exact CDL ownership + pending-state checks and per-item results |
+| `/api/requirements/cdl` | GET | Eligible CDL's pending/reviewed queues and unallocated/supply-unassigned exceptions |
 | `/api/requirements/[id]/status` | PATCH | Role-gated status transition; validates role + transition, writes audit log |
-| `/api/requirements/[id]/reopen` | POST | Creator reopens a closed requirement (`INCOMPLETE`, `CANNOT_BE_DONE`, `AUTO_CLOSED`). Clones the row, copies products + attachments, asks for new `expiry_date`, re-runs assignment, and starts at `OPEN` |
+| `/api/requirements/[id]/reopen` | POST | Creator-only clone through REOPEN RPC; copies content, re-routes RESTOCK directly to supply, other types to CDL review |
 | `/api/requirements/[id]/assign` | PATCH | Reassign to a different bijnisBuyer; only current assignee (role=bijnisBuyer) can call; status must be OPEN or IN_PROCESS; ASSIGNMENT_CHANGE written via DB trigger; assigned_date unchanged |
 | `/api/requirements/[id]/comment` | POST | Append to comment_log JSONB array; accepts optional `attachments: string[]` of Supabase public URLs; comment text is optional if attachments are present |
 | `/api/requirements/[id]/suggest-products` | POST | Upserts selected trading products into `mapped_products`; recalculates `products_suggested_count`; notifies creator via push |
 | `/api/trading-products` | POST | Proxies to Bijnis trading API v2 (`/g/ss/retool/trading/trading-session-rm-variant-list-v2`) with `Token-X` auth; parses `stockBlockingLiveOn` into an ISO timestamp; returns `{ data: products[], resultCount }` |
-| `/api/upload/chat` | POST | Upload a single file (multipart) to `reqflow_attachments` bucket; validates type + 5 MB limit; returns `{ url }` |
-| `/api/user` | GET | User info from users table |
+| `/api/upload/chat` | POST | Upload one image/PDF/Excel/CSV, max 5 MB; returns `{ url, file_name, storage_path }`; shared by chat and CDL attachments |
+| `/api/user` | GET | User info including the additional isCDL flag |
 | `/api/users/bijnisBuyers` | GET | All users with role='bijnisBuyer' (id, name, phone); used by reassign bottom sheet |
-| `/api/transcribe` | POST | Deepgram: audio → Hindi transcript |
+| `/api/transcribe` | POST | Audio (max 10 MB) → Hindi transcript; container sniffing and readable 4xx/5xx errors |
 | `/api/ai/fill-missing` | POST | AI fills missing fields from chat input; also supports `requestType: "category_suggestions"` to return top-5 ranked categories from `CATEGORY_LIST` |
 | `/api/ai/re-extract` | POST | Re-run extraction with edited system prompt |
 | `/api/brand-product/fuzzy-search` | POST | Trigram fuzzy search for brands/products; accepts optional `limit` param (default 5, max 20) |
@@ -80,17 +105,25 @@ npm run lint   # ESLint
 | `/api/cron/auto-complete` | GET | Protected by `CRON_SECRET`. Finds `AUTO_COMPLETED` transitions in last 25h and sends push to creators |
 
 ## DB schema (key tables)
-- **users** — `id BIGINT PK`, name, role, phone, darkstore_id, darkstore_name
-- **categories** — `id UUID PK`, name
+- **users** — `id BIGINT PK`, name, role, phone, darkstore_id, darkstore_name; `"isCDL" BOOLEAN NOT NULL DEFAULT FALSE` may be true only for role `bijnisBuyer`. SQL must quote the case-sensitive flag.
+- **categories** — `id UUID PK`, `category_name`, `supercategory_id`, `supercategory_name`. Canonical schema matches the live taxonomy; compatibility helpers also accept legacy `name`.
+- **cdl_assignments** — `(warehouse_id TEXT, supercategory_id TEXT)` composite PK; `cdl_user_id BIGINT FK users`; optional `cdl_name TEXT`, `darkstore_name TEXT` import metadata. Warehouse ID matches users.darkstore_id, not sellerid. Routing uses IDs; detail UI uses users.name. RLS enabled, service-role access.
 - **requirements** — `id UUID PK`, type (enum), status (default DRAFT, includes `AUTO_COMPLETED`), label_name, label_id, `is_generic BOOLEAN NOT NULL DEFAULT FALSE` (application allows it only for `NEW_VARIETY`), category_id, category_name (denorm), expiry_date, qty_required, `expected_price` (application requires `> 0` for NEW_LABEL/NEW_VARIETY), remarks, attachments `JSONB [{url, file_name, storage_path}]`, comment_log `JSONB`, created_by (FK users), updated_by (FK users, nullable — set by every write path for audit), assigned_to_user_id, assigned_date, `products_suggested_count INT DEFAULT 0`, `parent_requirement_id UUID FK requirements(id)` — set when a requirement is cloned via Re-Open
-- **requirement_products** — `id UUID PK`, requirement_id FK, product_id, product_name, notes. RESTOCK allows multiple rows; others max 1
+- **requirements (CDL/release fields)** — `cdl_user_id FK users`, `submitted_at`, `reviewed_at`, `cdl_rejection_reason`. Supply ownership (`assigned_to_user_id`, `assigned_date`) starts at direct RESTOCK submission/reopen or CDL approval for other types. Direct RESTOCK records have `submitted_at`, but no `cdl_user_id` or `reviewed_at`. No reviewed_by, review_decision, or review_version columns; the audit log records the decision-maker.
+- **requirement_products** — `id UUID PK`, requirement_id FK, product_id, product_name, notes. Supports multiple captured/edited product rows.
 - **mapped_products** — `id UUID PK`, productid, requirementid FK requirements(id) ON DELETE CASCADE, brandid, productname, variantid, landingprice, image_url, article_code, gender, availablestock, colorname, `stock_blocking_live_on TIMESTAMPTZ`, createdby FK users(id), createdat, updatedat. Unique index on `(requirementid, variantid)`. Stores trading products suggested by supply team against a requirement.
 - **brand_product_data** — brand_name, brand_id, product_name, product_id, bijnis_buyer_id, bijnis_buyer_name, supply_tl_id, supply_tl_name, category_name, **image**, **article_code**. Has GiST trigram indexes for fuzzy search
 - **ai_extractions** — requirement_id FK, extracted_data JSONB, model_used
 - **status_update_log** — audit trail for status/assignment/field changes
 - **push_subscriptions** — `id UUID PK`, `user_id BIGINT UNIQUE FK users`, `endpoint TEXT`, `p256dh TEXT`, `auth TEXT`, `device_info TEXT` (e.g. "Chrome on Android"), `created_at`. One row per user — upserted on re-subscribe.
 - Triggers: `set_updated_at()` stamps `updated_at` BEFORE UPDATE; `log_requirement_changes()` writes to `status_update_log` AFTER UPDATE when `status` or `assigned_to_user_id` changes — reads `updated_by` as `changed_by` (NULL if not set)
-- RPCs: `fuzzy_search_brands(query, limit)`, `fuzzy_search_products(query, limit)`
+- RPCs: `fuzzy_search_brands`, `fuzzy_search_products`, `append_comment`, `resolve_cdl`, `resolve_supply_owner`, `cdl_requirement_action`. Workflow/routing RPCs are service-role only. The action RPC locks rows, checks expected updated_at on review, and applies fields/products/attachments/audit/state atomically. Shared supply routing is used by both direct RESTOCK release and CDL approval.
+
+### Database setup
+- **New database:** run `supabase/schema.sql` once. It already contains the final CDL/editor functions. Import deployment-specific users, real category taxonomy, catalog, category buyer defaults, and CDL mappings; no dummy business IDs are seeded.
+- **Existing database:** apply `cdl-migration.sql`, then `cdl-editor-update.sql`, then `restock-direct-release.sql` (latest policy update last). If the first two are already applied, only run the latest file. It changes functions only and performs no backfill; there were no pending RESTOCK records at rollout. Do not rerun the whole canonical snapshot.
+- Optional mapping labels on an existing table: `ALTER TABLE cdl_assignments ADD COLUMN IF NOT EXISTS cdl_name TEXT, ADD COLUMN IF NOT EXISTS darkstore_name TEXT;`.
+- Storage buckets: public `reqflow_images`, `reqflow_audio`, `reqflow_attachments`.
 
 ### comment_log entry shape
 Each entry in `comment_log` is a JSONB object:
@@ -118,6 +151,7 @@ NEXT_PUBLIC_VAPID_PUBLIC_KEY=
 VAPID_PRIVATE_KEY=
 VAPID_SUBJECT=mailto:admin@reqflow.com
 BIJNIS_TRADING_API_TOKEN=
+CRON_SECRET=
 ```
 
 ## Chat Attachment System
@@ -176,7 +210,11 @@ Generated once via `npx web-push generate-vapid-keys`. Public key is `NEXT_PUBLI
 ### Notification triggers
 | Event | File | Notifies |
 |-------|------|---------|
-| Final save (new assignment) | `app/api/requirements/[id]/route.ts` | Assignee |
+| NEW_LABEL / NEW_VARIETY submission or reopened clone | `lib/cdl.ts` | Assigned CDL |
+| RESTOCK submission or reopened clone | `lib/cdl.ts` | Supply owner directly; notification does not imply CDL approval |
+| CDL approval | `lib/cdl.ts` | Supply owner and creator |
+| CDL rejection | `lib/cdl.ts` | Creator |
+| CDL review transfer | `lib/cdl.ts` | New mapped CDL |
 | Status change | `app/api/requirements/[id]/status/route.ts` | Creator (when assignee acts) or Assignee (when creator acts) |
 | Reassignment | `app/api/requirements/[id]/assign/route.ts` | New assignee |
 | Products suggested | `app/api/requirements/[id]/suggest-products/route.ts` | Creator |
@@ -237,7 +275,7 @@ This section documents every step end-to-end. Reference a step number when descr
    - Creates a row in `requirements` with `status = DRAFT`.
    - Sends `products` JSON array and `productImages` JSON map (first image per product).
    - Server saves product image URLs to `attachments` JSONB with `storage_path: "product-image:{product_id}"`.
-   - Immediately calls `PATCH /api/requirements/[id]` to finalize assignment and set `status = OPEN`.
+   - Immediately calls `PATCH /api/requirements/[id]` to validate the saved label/products and release directly: `status = OPEN`, supply owner resolved server-side, no CDL allocation or review timestamp. Expected delivery date must be today or later (India calendar).
    - No AI extraction. No `ExtractionReview` modal.
 
 #### 1.2 NEW_LABEL / NEW_VARIETY (AI extraction flow)
@@ -250,9 +288,12 @@ This section documents every step end-to-end. Reference a step number when descr
 3. On submit, the client POSTs to `/api/requirements`:
    - Creates a row in `requirements` with `status = DRAFT`.
    - Uploads each image to Supabase Storage bucket (`reqflow_images`); stores `[{url, file_name, storage_path}]` in `attachments` JSONB.
-   - Runs AI extraction (see Step 2) and saves the result to `ai_extractions`.
-   - Returns `{ requirementId, extracted_data, model_used, aiError }` to the client.
-4. Client opens `ExtractionReview` modal with the returned extraction.
+   - Returns the saved requirement ID and storage paths. The client then calls `POST /api/requirements/[id]/extract` separately to avoid creation/upload timeouts.
+   - Extraction is archived in `ai_extractions`; the response includes `extracted_data`, `model_used`, and `ai_error`.
+4. Client opens `ExtractionReview` with the returned extraction. Save failures are visible in both summary and chat, with retry that preserves entered details and catalog selections.
+
+#### 1.3 Trader minimum context
+For `role = 'bijnisTrader'`, Submit is disabled and the creation API rejects requests without non-whitespace notes or a supported non-empty image. RESTOCK may use non-whitespace remarks or an attached selected product's catalog image. Voice transcription counts as notes/remarks; the audio attachment by itself does not. Other roles retain their existing creation behaviour. Server validation runs before uploading files or creating a row.
 
 ---
 
@@ -315,7 +356,7 @@ Server calls two Supabase RPCs (pg_trgm GiST indexes, similarity threshold 0.15)
 - `fuzzy_search_brands(query, limit=5)` — returns `brand_name, brand_id, supply_tl_id, supply_tl_name, score` (DISTINCT ON lower(brand_name), tiebreak: highest score).
 - `fuzzy_search_products(query, limit=5)` — returns `product_name, product_id, brand_id, brand_name, bijnis_buyer_id, bijnis_buyer_name, score` (DISTINCT ON lower(product_name), tiebreak: highest score).
 
-Both RPCs source buyer/TL IDs directly from `brand_product_data` — **no second query is done at save time**.
+Both RPCs return buyer/TL hints from `brand_product_data`. These client hints are not authoritative for supply assignment: CDL approval resolves ownership server-side from the final saved catalog IDs.
 
 #### 4.2 Exact match detection
 A result is "exact" if `lower(result_name) === lower(query)`. Exact matches are auto-applied; non-exact matches become suggestion pills.
@@ -360,47 +401,26 @@ extracted_data,      ← full AI JSON archived in ai_extractions
 model_used
 ```
 
-#### 5.1 Assignment rule engine (`resolveAssignee`) — runs first, before any DB write
+#### 5.1 Submission gate
+`lib/cdl.ts` calls `cdl_requirement_action(..., 'SUBMIT', ...)`. The RPC locks the row, verifies creator ownership and DRAFT state, validates captured data/catalog IDs and resolves `category_id`. RESTOCK releases directly to `OPEN` through shared `resolve_supply_owner`, sets `submitted_at`, and leaves CDL fields empty. NEW_LABEL / NEW_VARIETY route to a CDL using warehouse × supercategory, save `PENDING_CDL_REVIEW`, `submitted_at` and `cdl_user_id`, and keep supply ownership empty. Missing/ineligible CDL mappings never bypass review for these types.
 
-`resolveAssignee` is async — priority order:
+#### 5.2 Type correction
+The transactional RPC preserves RESTOCK. For other types, generic requirements preserve NEW_VARIETY; otherwise a linked label produces NEW_VARIETY and no linked label produces NEW_LABEL. A product ID alone no longer auto-converts a requirement to RESTOCK. The response includes `corrected_type`; the extraction UI shows an amber correction message when appropriate.
 
-| Priority | Condition | Action |
-|----------|-----------|--------|
-| 1 | Any product in `products[]` has a non-null `product_id` **AND** `bijnis_buyer_id` is a valid number | `assigned_to_user_id = bijnis_buyer_id` (as BIGINT) |
-| 2 | No valid product match, but `label_id` is set **AND** `supply_tl_id` is a valid number | `assigned_to_user_id = supply_tl_id` (as BIGINT) |
-| 3 | Neither product nor label matched, but `category_name` has a row in `category_buyer_defaults` | `assigned_to_user_id = category_buyer_defaults.user_id` |
-| 4 | None of the above | `assigned_to_user_id = NULL` |
+#### 5.3 Transactional writes
+Requirement fields, replaced product rows, any supplied AI archive, and audit/state changes are committed together. Failure rolls back the entire action. RESTOCK submission notifies supply; other submissions notify the CDL. Chat/summary save errors are displayed with a retry action.
 
-**Generic NEW_VARIETY exception:** product and label assignment paths are skipped. Assignment uses only `category_buyer_defaults`; if the category has no mapping, the requirement remains unassigned.
+#### 5.4 Supply assignment — direct RESTOCK release or CDL approval
+Shared `resolve_supply_owner` derives ownership from validated catalog IDs on RESTOCK submission/reopen and NEW_LABEL / NEW_VARIETY approval, rather than trusting `bijnis_buyer_id` / `supply_tl_id` supplied by the client:
 
-When an assignment is resolved, `assigned_date` is also set to `NOW()`.
-`bijnis_buyer_id` and `supply_tl_id` are validated with `!isNaN(Number(id))` before casting to BIGINT, so non-numeric values from dirty catalog data are safely ignored.
+| Priority | Source |
+|----------|--------|
+| 1 | Matched products' catalog `bijnis_buyer_id`, joined to an existing user |
+| 2 | Matched label's catalog `supply_tl_id`, joined to an existing user |
+| 3 | `category_buyer_defaults.category_name → user_id` |
+| 4 | NULL; visible in the supply-unassigned exception queue |
 
-**`category_buyer_defaults` table** — stores the category → default bijnisBuyer mapping used by priority 3:
-- `category_name TEXT PRIMARY KEY` — matches values in `CATEGORY_LIST` exactly
-- `user_id BIGINT NOT NULL REFERENCES users(id)` — the bijnisBuyer to assign
-- One row per category (one-to-one). Categories without a row fall through to NULL.
-- Seeded with 14 mappings: Boots, Crocks, Formals, Jeans, Loafers, Sandals, School Shoes, Shirts, Shorts, Slippers, Sneakers, Sports, T-Shirts, Track Pants.
-
-#### 5.2 Requirement type correction (`resolveType`) — runs after `resolveAssignee`
-
-The user-selected type is **overridden** based on catalog match results:
-
-| Condition | Corrected type |
-|-----------|----------------|
-| User selected `RESTOCK` | `RESTOCK` (never auto-corrected) |
-| Any product in `products[]` has a non-null `product_id` | `RESTOCK` |
-| No product match, but `label_id` is set | `NEW_VARIETY` |
-| Neither `product_id` nor `label_id` found | `NEW_LABEL` |
-
-`is_generic = true` always preserves `NEW_VARIETY`, regardless of product or label matches.
-
-The corrected type is written to `requirements.type` in the UPDATE. The PATCH response always includes `corrected_type` in `data`. If the client detects `corrected_type !== original type`, it shows an amber info banner on the success screen (auto-dismisses after 4 s).
-
-#### 5.3 DB writes (in order)
-1. `UPDATE requirements` — sets all fields + `type` (corrected) + `status = OPEN` + `assigned_to_user_id` + `assigned_date`.
-2. `DELETE + INSERT requirement_products` — replaces all product rows for the requirement.
-3. `INSERT ai_extractions` — archives the full extracted JSON (non-fatal if this fails; **skipped for RESTOCK** since no AI extraction is run).
+Generic NEW_VARIETY skips product/label ownership and uses category defaults only; `label_id` is forced NULL. Candidate catalog IDs are compared as text to existing user IDs, so dirty non-numeric values do not trigger BIGINT-cast failures. `assigned_date` starts when a supply owner is resolved on release. If none resolves, status is still OPEN and the record appears in supply-unassigned exceptions (including RESTOCK without reviewed_at). Buyer defaults are deployment data, not hardcoded schema seeds.
 
 ---
 
@@ -431,17 +451,19 @@ GiST trigram indexes: `idx_brand_trgm` on `brand_name`, `idx_product_trgm` on `p
 | Status | Meaning |
 |--------|---------|
 | `DRAFT` | Created by form submit; awaiting AI extraction review |
-| `OPEN` | Extraction finalized; waiting for assignee to act |
+| `PENDING_CDL_REVIEW` | Submitted; awaiting assigned CDL approval or rejection |
+| `CDL_REJECTED` | Terminal rejection before release to supply; reason required |
+| `OPEN` | Released directly for RESTOCK or approved by CDL for other types; waiting for assignee to act |
 | `IN_PROCESS` | Assignee has started working |
 | `REVIEW_FOR_COMPLETION` | Assignee finished; waiting for creator's review |
 | `COMPLETED` | Creator accepted the work |
 | `PARTIALLY_COMPLETE` | Creator accepted partial completion |
 | `INCOMPLETE` | Creator rejected the work |
 | `CANNOT_BE_DONE` | Assignee marked as impossible |
-| `AUTO_CLOSED` | Auto-closed by system after 30 days of inactivity |
+| `AUTO_CLOSED` | Auto-closed in OPEN/IN_PROCESS after 30 days from release: reviewed_at, then submitted_at, then created_at fallback |
 | `AUTO_COMPLETED` | Auto-completed by system after 10 days in Review for Completion with no creator action |
 
-`DRAFT → OPEN` is automatic (happens during extraction finalization in Step 5 — not user-initiated).
+RESTOCK finalization performs `DRAFT → OPEN`. NEW_LABEL / NEW_VARIETY perform `DRAFT → PENDING_CDL_REVIEW → OPEN` through CDL approval. The normal supply-status endpoint cannot bypass the review gate for those types.
 
 #### 6.2b Re-Open transition (creator-only, not a state transition)
 
@@ -468,11 +490,13 @@ A user must be the **creator** (`created_by = userId`) or the **assignee** (`ass
 | IN_PROCESS | REVIEW_FOR_COMPLETION |
 | IN_PROCESS | CANNOT_BE_DONE |
 
-Terminal states (no further transitions): `COMPLETED`, `PARTIALLY_COMPLETE`, `INCOMPLETE`, `CANNOT_BE_DONE`, `AUTO_CLOSED`, `AUTO_COMPLETED`.
+Terminal states (no further transitions): `CDL_REJECTED`, `COMPLETED`, `PARTIALLY_COMPLETE`, `INCOMPLETE`, `CANNOT_BE_DONE`, `AUTO_CLOSED`, `AUTO_COMPLETED`.
 
 **Full transition diagram:**
 ```
-DRAFT ──(auto)──► OPEN
+DRAFT → PENDING_CDL_REVIEW ──(CDL approves)──► OPEN
+                └──(CDL rejects)──► CDL_REJECTED (terminal)
+RESTOCK: DRAFT ──(validated direct release)──► OPEN
                    │ (assignee)
                    ▼
               IN_PROCESS ──► CANNOT_BE_DONE
@@ -497,7 +521,8 @@ Server-side validation (in order):
 1. Fetch `status`, `created_by`, `assigned_to_user_id` for the requirement (404 if missing).
 2. Determine `isCreator` and `isAssignee` from `userId`.
 3. Check if `newStatus` is in the allowed set for the user's role(s) and current status — return **403** if not.
-4. `UPDATE requirements SET status = newStatus, updated_by = userId` (triggers DB audit log).
+4. Require at least one mapped product before the assignee enters REVIEW_FOR_COMPLETION.
+5. `UPDATE requirements SET status = newStatus, updated_by = userId` (triggers DB audit log).
 
 #### 6.4 DB audit trail
 
@@ -534,14 +559,14 @@ Every status change fires the `log_requirement_changes()` trigger which inserts 
 2. On confirm: `POST /api/requirements/[id]/reopen` with `{ userId, newExpiryDate }`.
 3. Server **clones** the original requirement into a new row:
    - Copies `type`, `label_name`, `label_id`, `is_generic`, `category_id`, `category_name`, `qty_required`, `expected_price`, `remarks`, `notes`, `attachments`
-   - Sets `status = OPEN`, `comment_log = []`, `products_suggested_count = 0`
+   - Sets `status = OPEN` for RESTOCK or `PENDING_CDL_REVIEW` for other types; resets `comment_log = []`, `products_suggested_count = 0`
    - Sets `parent_requirement_id = original.id`
-   - Sets `created_by = original.created_by`, `updated_by = null`
+   - Sets `created_by = original.created_by`, `updated_by = acting creator`
    - Uses the provided `newExpiryDate`
 4. Server copies `requirement_products` rows to the new requirement.
-5. Server re-runs `resolveAssignee` and `resolveType` (same logic as Step 5) on the cloned products. Generic clones remain `NEW_VARIETY` and use category-default assignment only.
-6. Server writes a `STATUS_CHANGE` entry to `status_update_log` for the clone (`old_value: null, new_value: OPEN`).
-7. Server sends push notification to the newly assigned buyer.
+5. REOPEN preserves the saved type. RESTOCK revalidates the catalog and new date, recalculates supply ownership, and releases an OPEN clone with empty CDL/review fields. NEW_LABEL / NEW_VARIETY clones route to CDL review without supply assignment.
+6. Server writes the clone's initial `STATUS_CHANGE` entry (`old_value: null`, new status OPEN or PENDING_CDL_REVIEW). Fields, products, routing and initial log are atomic.
+7. RESTOCK notifies the resolved supply owner directly; other clones notify their CDL.
 8. The **original requirement is untouched** — it stays in its closed state forever.
 
 #### 6.5.3 UI indicators
@@ -553,7 +578,7 @@ Every status change fires the `log_requirement_changes()` trigger which inserts 
 | File | Role |
 |------|------|
 | `app/requirements/[id]/page.tsx` | `ReopenSheet` bottom-sheet component; `Re-Opened` badge on header; `canReopen` logic in `CollapsibleOverview` |
-| `app/api/requirements/[id]/reopen/route.ts` | `POST` handler; clone logic, re-runs `resolveAssignee`/`resolveType`, writes audit log, sends push |
+| `app/api/requirements/[id]/reopen/route.ts` | `POST` handler; calls REOPEN RPC, notifies supply or CDL based on type, returns cloned requirement ID |
 
 ---
 
@@ -597,15 +622,16 @@ Every status change fires the `log_requirement_changes()` trigger which inserts 
 
 The home page has two tabs: **Requirements by me** (`byMe`) and **Req for me** (`forMe`). Each tab has its own set of named filter pills. Switching tabs resets the active filter to **All Open**.
 
-Filter state is a `FilterKey` string (not a raw status value). Filtering logic lives in `displayedRequirements` useMemo.
+Filter state is a `FilterKey` string in the URL's `filter` parameter (not a raw status value). Filtering logic lives in `displayedRequirements` useMemo. Detail links and Back preserve the selected filter. CDL Review is the first pill, but All Open remains the default.
 
 #### 8.1 "Requirements by me" filters
 
 | Filter | Label | Statuses / Logic |
 |--------|-------|-----------------|
-| `all_open` | All Open | DRAFT, OPEN, IN_PROCESS, REVIEW_FOR_COMPLETION |
+| `cdl_review` | CDL Review (first pill) | PENDING_CDL_REVIEW |
+| `all_open` | All Open | OPEN, IN_PROCESS, REVIEW_FOR_COMPLETION |
 | `action_pending` | Action Pending | REVIEW_FOR_COMPLETION always; plus OPEN/IN_PROCESS only when `comment_log` is non-empty and the last comment's `userId ≠ currentUserId` |
-| `closed` | Closed | COMPLETED, INCOMPLETE, PARTIALLY_COMPLETE, CANNOT_BE_DONE, AUTO_CLOSED, AUTO_COMPLETED |
+| `closed` | Closed | CDL_REJECTED, COMPLETED, INCOMPLETE, PARTIALLY_COMPLETE, CANNOT_BE_DONE, AUTO_CLOSED, AUTO_COMPLETED |
 
 **Action Pending detail:** For OPEN/IN_PROCESS requirements, the condition is: at least one comment exists AND the last entry in `comment_log[]` has `userId !== currentUserId`. Requirements with an empty `comment_log` are excluded from this filter even if their status is OPEN or IN_PROCESS.
 
@@ -613,14 +639,18 @@ Filter state is a `FilterKey` string (not a raw status value). Filtering logic l
 
 | Filter | Label | Statuses |
 |--------|-------|---------|
+| `cdl_review` | CDL Review (first pill; eligible CDL only) | Pending requirements with cdl_user_id = current user |
 | `all_open` | All Open | OPEN, IN_PROCESS |
 | `follow_up` | Follow Up | REVIEW_FOR_COMPLETION (assignee tracking items they've submitted, awaiting creator closure) |
+| `cannot_be_done` | Cannot Be Done | CANNOT_BE_DONE |
+| `incomplete` | Incomplete | INCOMPLETE, PARTIALLY_COMPLETE |
 | `closed` | Closed | COMPLETED, AUTO_CLOSED, AUTO_COMPLETED |
 
 #### 8.3 Data requirements
 - Both `GET /api/requirements` (byMe) and `GET /api/requirements/assigned` (forMe) now return `comment_log` in the select.
-- `GET /api/requirements/assigned` excludes DRAFT but **includes COMPLETED** (needed for the Closed filter).
-- Tab badge counts exclude both DRAFT and COMPLETED regardless.
+- `GET /api/requirements/assigned` combines supply assignments with pending CDL assignments only for an eligible `bijnisBuyer` with `isCDL = true`; it excludes DRAFT but includes COMPLETED.
+- Tab badge counts exclude DRAFT and terminal statuses. Pending CDL assignments contribute to the CDL's workload count.
+- The CDL Review pill in Req for me is hidden from non-CDLs. There is no global CDL queue button. `/cdl?userId=<id>` remains available for reviewed and exception queues.
 
 #### 8.4 Key constants (`app/page.tsx`)
 - `BY_ME_FILTERS` / `FOR_ME_FILTERS` — ordered filter definitions `{ key, label }[]`
@@ -632,7 +662,7 @@ Filter state is a `FilterKey` string (not a raw status value). Filtering logic l
 ### Step 9 — Suggest Products workflow (`app/requirements/[id]/suggest-products/page.tsx` + `POST /api/requirements/[id]/suggest-products`)
 
 #### 9.1 Who can suggest
-Any user with `role = 'bijnisBuyer'` sees the **"Suggest Products"** sticky button on the requirement detail page. The button navigates to `/requirements/[id]/suggest-products?userId=X`.
+A user with `role = 'bijnisBuyer'` sees **"Suggest Products"** only in `OPEN`, `IN_PROCESS`, or `REVIEW_FOR_COMPLETION`. The API enforces the same role/status restriction. Pending or rejected CDL requirements cannot receive supply suggestions. The button navigates to `/requirements/[id]/suggest-products?userId=X`.
 
 #### 9.2 Trading API fetch
 On mount the page loads the requirement to get `category_name` and `created_by`, then POSTs to `/api/trading-products` with:
@@ -696,7 +726,7 @@ Logic:
 Scheduled via `vercel.json` to run daily at **02:00 UTC**.
 
 Logic:
-1. Query `status_update_log` for rows where `change_type = 'STATUS_CHANGE'`, `new_value = 'AUTO_COMPLETED'`, and `changed_at` is within the last 25 hours.
+1. Query `status_update_log` for rows where `change_type = 'STATUS_CHANGE'`, `new_value = 'AUTO_COMPLETED'`, and `changed_at` is within the last 25 hours. The joined requirement must still be AUTO_COMPLETED.
 2. For each matching requirement, send a push notification to the creator:
    - Title: *"Requirement Auto Completed"*
    - Body: *"Your requirement 'Label Name' was automatically completed after 10 days with no action."*
@@ -718,6 +748,63 @@ Logic:
 | `app/api/requirements/[id]/status/route.ts` | `TERMINAL_STATUSES` guard blocks any transition from `AUTO_COMPLETED` |
 
 ---
+
+### Step 10.5 — Auto-close and CDL exclusions
+
+`auto_close_stale_requirements()` runs daily at 02:00 UTC and only updates `OPEN` / `IN_PROCESS` records older than 30 days measured from `COALESCE(reviewed_at, submitted_at, created_at)`. CDL review waiting time and RESTOCK draft time never consume the supply window; legacy rows fall back to creation time. Direct RESTOCK must not get a fake reviewed_at. This is an age-based policy, not a timer reset by chat messages. Both cron functions use explicit status allowlists, so neither `PENDING_CDL_REVIEW` nor `CDL_REJECTED` is auto-updated. Auto-completion checks the current status in the final UPDATE, avoiding a stale selection overwriting a concurrent decision.
+
+---
+
+### Step 11 — CDL review (`CDLReview.tsx` + `/api/requirements/[id]/review`)
+
+#### 11.1 Capability and mapping
+- CDL is an additional capability, **not a new role**: eligible users have `role = 'bijnisBuyer'` and `"isCDL" = true`; SQL constrains the flag to buyers.
+- `cdl_assignments` maps `(warehouse_id, supercategory_id)` to an existing eligible user. Match warehouse_id with the creator's `users.darkstore_id`; do not use sellerid.
+- Category master IDs determine supercategory routing. Optional mapping `cdl_name` / `darkstore_name` are import metadata; detail names come from `users.name`.
+- Mapping inserts/updates/deletes and eligibility changes refresh pending allocations. Unmapped/ineligible requirements remain pending and unallocated, without supply ownership.
+- A missing warehouse/supercategory mapping must never bypass review for NEW_LABEL / NEW_VARIETY. RESTOCK bypasses CDL entirely, including on reopening. Existing supply-stage records remain legacy records.
+
+#### 11.2 Queue, detail and fields
+- **CDL Review** is the first pill for creators and for eligible buyers in **Req for me**. It shows pending reviews only; pending reviews do not appear in All Open. There is no global queue CTA.
+- `/cdl?userId=<id>` remains available for reviewed items, unallocated review work and approved-but-supply-unassigned exceptions.
+- The detail overview includes the CDL's name. The assigned CDL sees a single pending-review editor whose header also shows **Created by** with the trader's name, with no duplicate static details beneath it and no top "Awaiting CDL review" banner. Other viewers keep the normal read-only detail layout.
+- Only NEW_LABEL / NEW_VARIETY can enter this editor. Type is displayed read-only; New Variety exposes an editable **Generic requirement** checkbox. Generic makes the label optional, clears label_id, and changes assignment to category defaults. Disabling it restores label validation. RESTOCK uses its manual creation flow and direct release instead.
+- Label Find performs catalog matching; selected labels show **Label Linked**. Product names/notes remain editable, but **no product recommendations, automatic product lookup or product Find CTA** are shown. Editing a name clears its product_id; unchanged linked products retain their IDs. RESTOCK catalog validation occurs on its direct submission/reopen path.
+- The category dropdown contains only categories from supercategories mapped to this CDL **for the creator's warehouse**. GET filters the options; POST revalidates the scope. Do not re-add the removed category helper sentence. The SQL RPC retains transfer handling if routing changes, but the normal editor cannot choose another CDL's supercategory.
+- **Expiry date** (not delivery date in this editor) must be today or later. Client, API and SQL validate it; client/API use `todayInIndia()`, SQL uses Asia/Kolkata calendar time.
+- Remarks have a larger minimum height; voice transcripts append below existing remarks and remain editable. Original trader notes are available in a compact read-only disclosure.
+- Shared icons, visible red delete controls and mobile-sized tap targets are used; destructive meaning must not depend on hover. Do not restore the removed generic assignment explanation, voice section title or voice instructional helper.
+
+#### 11.3 Decisions and concurrency
+- Default actions are **Reject** and **Approve**.
+- Tapping Reject opens the reason textarea, changes Reject to **Confirm reject**, and replaces Approve with **Cancel**. Approval is unavailable while rejecting.
+- Cancel (or the reason panel's close control) hides the textarea, clears reason/error and restores Reject/Approve. It makes no API request and keeps edited requirement fields intact.
+- A non-whitespace reason is mandatory for rejection. Reject sets terminal `CDL_REJECTED` and notifies the creator; there is no clarification or resubmission state.
+- Approve saves the edited fields, Generic flag, replacement products, added attachments, audit entries, OPEN state and supply assignment in one transaction. If routing changes, the RPC can keep it pending and reallocate instead of releasing it.
+- The RPC locks the row, verifies reviewer eligibility/ownership and compares the expected `updated_at`. Stale requests fail and require refresh; a new chat message may also require refresh. No review_version counter is stored.
+- `updated_by` and the existing audit log identify the actual decision-maker. No reviewed_by / review_decision fields or "Reviewed by CDL" badge are used. Field/product/attachment edits are stored as FIELD_UPDATE entries.
+
+#### 11.4 Review attachments and in-app viewer
+- Existing attachments are displayed and preserved. Up to **3 new files per review**, **5 MB each**, can be uploaded through `/api/upload/chat`: JPEG/PNG/WEBP/GIF, PDF, Excel and CSV.
+- The upload response includes URL, filename and path. Added requirement attachments use `storage_path: "reqflow_attachments:<path>"`; original image, `product-image:` and `audio:` markers remain unchanged.
+- The review API validates that new URLs belong to the configured Supabase bucket and acting user's path. SQL appends additions, never replaces the original array, in the same transaction as approval/transfer. New uploads can be removed before approval; rejection does not persist edited fields or additions.
+- Tapping a thumbnail opens **ReviewAttachmentViewer** on the same screen, not a new tab. It supports image pinch zoom (1×–4×), pan, zoom/reset controls, swipe/previous/next, inline PDF/audio, file download, close, Escape/keyboard controls, focus restoration and background scroll locking. The portal keeps controls outside disabled form fieldsets.
+
+#### 11.5 Voice transcription
+- CDL uses MediaRecorder and waits for the completed recording. `lib/audio.ts` decodes the container with Web Audio, mixes channels to mono, caps the sample rate at 16 kHz and encodes a real PCM16 WAV (never just relabel compressed bytes).
+- Empty/incomplete/very short recordings fail locally. Prepared audio is playable and retained for retry after request failures. On success the transcript is appended exactly once to the latest remarks value. Stop/processing/upload states block decisions until finished.
+- `/api/transcribe` accepts at most 10 MB and `lib/transcribe.ts` detects actual WAV/WebM/Ogg/MP4/MP3/AAC signatures instead of trusting MIME labels. Deepgram Nova-3 uses Hindi and smart formatting. Decoder failures become actionable 422 responses; raw provider JSON is logged server-side rather than shown in the UI.
+- Microphone tracks, decoding contexts, timers, request controllers and object URLs are cleaned up. Audio regression checks: `node --test lib/__tests__/audio.test.mjs` on Node 22.18+ / 24+.
+- Database workflow/cron/editor checks use an isolated PGlite database. See `supabase/CDL-SETUP.md` for optional test-package installation and execution; these checks never write to Supabase.
+
+#### 11.6 Bulk review API
+- `POST /api/requirements/bulk-review` accepts `{ cdlId, requirementIds: string[], action: "APPROVE" | "REJECT", reason? }`. **Action is mandatory and has no default.** REJECT requires one non-whitespace reason, applied to all successful rejections (max 2000 characters).
+- The request must contain 1–25 unique valid UUIDs. IDs are normalized/deduplicated before processing; response `summary.requested` counts unique IDs and `duplicatesSkipped` reports duplicates.
+- Only an eligible `bijnisBuyer` with `isCDL = true` may act. Each requirement must be NEW_LABEL / NEW_VARIETY with exactly that `cdl_user_id` and `PENDING_CDL_REVIEW` status. RESTOCK returns per-item `REVIEW_NOT_REQUIRED`. Bulk review does not claim unallocated work.
+- Approval uses existing saved fields, validates warehouse-scoped categories and invokes the same transactional RPC with the fetched `updated_at`. Mandatory fields, expiry dates, catalog IDs, Generic routing, audit logging, concurrency and supply assignment follow the individual review flow. No field edits or attachment additions are accepted by the bulk API.
+- Up to three decisions run concurrently. Each RPC is its own transaction; an item failure does not roll back successful items. Results retain input order, with status/assignment for successes and code/error for failures. A valid batch returns HTTP 200 even when some or all items fail; malformed requests return 400, ineligible CDLs 403, and request-wide database errors 500.
+- Approved-but-supply-unassigned records return `status: OPEN, assignedToUserId: null`. If routing changes during processing, the actual returned pending/transfer state is reported rather than labelled approved. Notifications run only for successful actions using Next.js `after()`.
+- No SQL migration is needed for this endpoint. Request/orchestration tests: `node --test lib/__tests__/cdl-bulk.test.mjs`; `supabase/tests/cdl-workflow.mjs` also exercises real bulk approvals/rejections and supply assignment in the isolated database.
 
 ## Known quirks
 - Folder name `reqFlow_exp` has capitals — was scaffolded in `/tmp/reqflow-exp` then moved

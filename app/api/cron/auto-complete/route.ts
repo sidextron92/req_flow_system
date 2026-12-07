@@ -16,6 +16,7 @@ export async function GET(request: Request) {
     .select("requirement_id, requirements!inner(created_by, label_name)")
     .eq("change_type", "STATUS_CHANGE")
     .eq("new_value", "AUTO_COMPLETED")
+    .eq("requirements.status", "AUTO_COMPLETED")
     .gte("changed_at", new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
 
   if (error) {

@@ -48,6 +48,8 @@ type TabId = "byMe" | "forMe";
 
 const STATUS_COLORS: Record<string, string> = {
   DRAFT:                 "bg-gray-100 text-gray-600",
+  PENDING_CDL_REVIEW:     "bg-amber-100 text-amber-700",
+  CDL_REJECTED:           "bg-red-100 text-red-700",
   OPEN:                  "bg-green-100 text-green-700",
   IN_PROCESS:            "bg-yellow-100 text-yellow-700",
   REVIEW_FOR_COMPLETION: "bg-purple-100 text-purple-700",
@@ -70,7 +72,7 @@ const TYPE_COLORS: Record<string, string> = {
   NEW_VARIETY: "text-violet-600",
 };
 
-const EXCLUDED_FOR_COUNT = new Set(["DRAFT", "COMPLETED", "INCOMPLETE", "PARTIALLY_COMPLETE", "CANNOT_BE_DONE", "AUTO_CLOSED", "AUTO_COMPLETED"]);
+const EXCLUDED_FOR_COUNT = new Set(["DRAFT", "CDL_REJECTED", "COMPLETED", "INCOMPLETE", "PARTIALLY_COMPLETE", "CANNOT_BE_DONE", "AUTO_CLOSED", "AUTO_COMPLETED"]);
 
 // ─── Filter definitions ────────────────────────────────────────────────────────
 
@@ -82,6 +84,7 @@ interface FilterDef {
 }
 
 const BY_ME_FILTERS: FilterDef[] = [
+  { key: "cdl_review",     label: "CDL Review" },
   { key: "all_open",       label: "All Open" },
   { key: "action_pending", label: "Action Pending" },
   { key: "closed",         label: "Closed" },
@@ -97,11 +100,13 @@ const FOR_ME_FILTERS: FilterDef[] = [
 
 const BY_ME_STATUS_SETS: Record<FilterKey, Set<string>> = {
   all_open: new Set(["OPEN", "IN_PROCESS", "REVIEW_FOR_COMPLETION"]),
-  closed:   new Set(["COMPLETED", "INCOMPLETE", "PARTIALLY_COMPLETE", "CANNOT_BE_DONE", "AUTO_CLOSED", "AUTO_COMPLETED"]),
+  cdl_review: new Set(["PENDING_CDL_REVIEW"]),
+  closed:   new Set(["CDL_REJECTED", "COMPLETED", "INCOMPLETE", "PARTIALLY_COMPLETE", "CANNOT_BE_DONE", "AUTO_CLOSED", "AUTO_COMPLETED"]),
 };
 
 const FOR_ME_STATUS_SETS: Record<FilterKey, Set<string>> = {
   all_open:       new Set(["OPEN", "IN_PROCESS"]),
+  cdl_review:     new Set(["PENDING_CDL_REVIEW"]),
   follow_up:      new Set(["REVIEW_FOR_COMPLETION"]),
   cannot_be_done: new Set(["CANNOT_BE_DONE"]),
   incomplete:     new Set(["INCOMPLETE", "PARTIALLY_COMPLETE"]),
@@ -713,12 +718,16 @@ function FilterPills({
   activeTab,
   activeFilter,
   onFilterChange,
+  isCDL,
 }: {
   activeTab: TabId;
   activeFilter: FilterKey;
   onFilterChange: (f: FilterKey) => void;
+  isCDL: boolean;
 }) {
-  const filters = activeTab === "byMe" ? BY_ME_FILTERS : FOR_ME_FILTERS;
+  const filters = activeTab === "byMe" ? BY_ME_FILTERS : isCDL
+    ? [{ key: "cdl_review", label: "CDL Review" }, ...FOR_ME_FILTERS]
+    : FOR_ME_FILTERS;
 
   return (
     <div className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1 scrollbar-hide">
@@ -770,9 +779,9 @@ function HomeContent() {
   const [assignedRequirements, setAssignedReqs] = useState<AssignedRequirement[]>([]);
   const [assignedLoading, setAssignedLoading]   = useState(false);
   const [userRole, setUserRole]                 = useState<string | null>(null);
+  const [isCDL, setIsCDL] = useState(false);
   const [userName, setUserName]                 = useState<string | null>(null);
   const [formOpen, setFormOpen]                 = useState(false);
-  const [activeFilter, setActiveFilter]         = useState<FilterKey>("all_open");
   const [sort, setSort]                         = useState<SortOption>("created_desc");
   const [searchQuery, setSearchQuery]           = useState("");
   const [activeLabel, setActiveLabel]           = useState<string | null>(null);
@@ -782,6 +791,14 @@ function HomeContent() {
   const tabParam = searchParams.get("tab") as TabId | null;
   const defaultTab: TabId = userRole === "bijnisTrader" ? "byMe" : "forMe";
   const activeTab: TabId  = (tabParam === "byMe" || tabParam === "forMe") ? tabParam : defaultTab;
+  const requestedFilter = searchParams.get("filter") ?? "all_open";
+  const availableFilters = activeTab === "byMe" ? BY_ME_FILTERS.map(f => f.key)
+    : [...FOR_ME_FILTERS.map(f => f.key), ...(isCDL ? ["cdl_review"] : [])];
+  const activeFilter = availableFilters.includes(requestedFilter) ? requestedFilter : "all_open";
+
+  function setActiveFilter(filter: FilterKey) {
+    router.replace(`/?userId=${userId}&tab=${activeTab}&filter=${filter}`, { scroll: false });
+  }
 
   const fetchAllData = useCallback(async () => {
     if (!userId) return;
@@ -810,6 +827,7 @@ function HomeContent() {
     if (userResult.status === "fulfilled" && userResult.value.ok) {
       const json = await userResult.value.json();
       setUserRole(json.data?.role ?? null);
+      setIsCDL(json.data?.role === "bijnisBuyer" && json.data?.isCDL === true);
       setUserName(json.data?.name ?? null);
     }
   }, [userId]);
@@ -817,7 +835,6 @@ function HomeContent() {
   useEffect(() => { fetchAllData(); }, [fetchAllData]);
 
   function switchTab(tab: TabId) {
-    setActiveFilter("all_open");
     setSort("created_desc");
     setSearchQuery("");
     setActiveLabel(null);
@@ -855,7 +872,7 @@ function HomeContent() {
       if (activeFilter === "action_pending") {
         list = source.filter((r) => {
           if (r.status === "REVIEW_FOR_COMPLETION") return true;
-          if (r.status === "OPEN" || r.status === "IN_PROCESS") {
+          if (["OPEN", "IN_PROCESS"].includes(r.status)) {
             const log = r.comment_log;
             if (!log || log.length === 0) return false;
             return log[log.length - 1].userId !== userId;
@@ -977,6 +994,7 @@ function HomeContent() {
               activeTab={activeTab}
               activeFilter={activeFilter}
               onFilterChange={setActiveFilter}
+              isCDL={isCDL}
             />
 
             {isActiveTabLoading ? (
@@ -989,7 +1007,9 @@ function HomeContent() {
               <div className="text-center text-gray-400 py-16 text-sm">
                 {hasActiveSecondaryFilter
                   ? "No requirements match your search."
-                  : activeTab === "byMe"
+                  : activeFilter === "cdl_review"
+                    ? "No requirements pending CDL review."
+                    : activeTab === "byMe"
                     ? (requirements.length === 0
                         ? "No requirements yet. Create your first one!"
                         : "No requirements match this filter.")
@@ -1005,11 +1025,11 @@ function HomeContent() {
                       key={req.id}
                       req={req}
                       onClick={() =>
-                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}`)
+                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}&filter=${activeFilter}`)
                       }
                       onChatClick={(e) => {
                         e.stopPropagation();
-                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}&openChat=true`);
+                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}&filter=${activeFilter}&openChat=true`);
                       }}
                     />
                   ) : (
@@ -1017,11 +1037,11 @@ function HomeContent() {
                       key={req.id}
                       req={req as AssignedRequirement}
                       onClick={() =>
-                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}`)
+                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}&filter=${activeFilter}`)
                       }
                       onChatClick={(e) => {
                         e.stopPropagation();
-                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}&openChat=true`);
+                        router.push(`/requirements/${req.id}?userId=${userId}&tab=${activeTab}&filter=${activeFilter}&openChat=true`);
                       }}
                     />
                   )
@@ -1035,6 +1055,7 @@ function HomeContent() {
       <RequirementForm
         isOpen={formOpen}
         userId={userId}
+        userRole={userRole}
         onClose={() => setFormOpen(false)}
         onSubmitSuccess={fetchAllData}
       />

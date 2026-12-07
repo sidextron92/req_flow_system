@@ -59,5 +59,5 @@ export async function POST(req: NextRequest) {
     .from(CHAT_BUCKET)
     .getPublicUrl(storagePath);
 
-  return NextResponse.json({ url: publicUrl }, { status: 200 });
+  return NextResponse.json({ url: publicUrl, file_name: safeName, storage_path: storagePath }, { status: 200 });
 }

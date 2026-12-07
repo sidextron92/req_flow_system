@@ -2,6 +2,7 @@
 
 import { CATEGORY_NAMES } from "@/lib/ai.config";
 import { getTradingWindowText } from "@/lib/trading-window";
+import CDLReview from "@/app/components/CDLReview";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 
@@ -57,6 +58,9 @@ interface Requirement {
   id: string;
   type: string;
   status: string;
+  cdl_user_id: number | null;
+  cdl_name: string | null;
+  cdl_rejection_reason: string | null;
   label_name: string | null;
   label_id: string | null;
   is_generic: boolean;
@@ -102,6 +106,8 @@ interface BijnisBuyer {
 
 const STATUS_COLORS: Record<string, string> = {
   DRAFT:                 "bg-gray-100 text-gray-600",
+  PENDING_CDL_REVIEW:     "bg-amber-100 text-amber-700",
+  CDL_REJECTED:           "bg-red-100 text-red-700",
   OPEN:                  "bg-green-100 text-green-700",
   IN_PROCESS:            "bg-yellow-100 text-yellow-700",
   REVIEW_FOR_COMPLETION: "bg-purple-100 text-purple-700",
@@ -1019,6 +1025,12 @@ function CollapsibleOverview({
 
       {/* Status update actions + Reopen */}
       <div className="px-4 pb-4 flex flex-col gap-2">
+        {(req.cdl_user_id || req.status === "PENDING_CDL_REVIEW") && (
+          <p className="text-sm text-gray-600">
+            <span className="text-gray-400">CDL: </span>
+            <span className="font-medium text-gray-800">{req.cdl_name ?? (req.cdl_user_id ? `User ${req.cdl_user_id}` : "Unallocated")}</span>
+          </p>
+        )}
         <StatusUpdater req={req} userId={userId} onStatusChange={onStatusChange} onSuggestProducts={onSuggestProducts} />
         {canReopen && (
           <button
@@ -1051,9 +1063,9 @@ function CollapsibleOverview({
           )}
 
           {/* "For me" context: assignee + creator side by side */}
-          {req.assigned_to_user_id === userId && (
+          {(req.assigned_to_user_id === userId || req.cdl_user_id === userId) && (
             <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-              <div className="flex flex-col gap-1">
+              {req.assigned_to_user_id && <div className="flex flex-col gap-1">
                 <span className="text-xs text-gray-400">Assigned to</span>
                 <span className="text-sm font-medium text-gray-800">
                   {assignedUser ? assignedUser.name : `User ${req.assigned_to_user_id}`}
@@ -1072,7 +1084,7 @@ function CollapsibleOverview({
                     Change assignee
                   </button>
                 )}
-              </div>
+              </div>}
               {createdByUser && (
                 <div className="flex flex-col gap-1">
                   <span className="text-xs text-gray-400">Created by</span>
@@ -1847,6 +1859,8 @@ function DetailContent() {
   const [statusUpdates, setStatusUpdates]         = useState<StatusUpdateEntry[]>([]);
   const [userName, setUserName]                   = useState<string>("");
   const [userRole, setUserRole]                   = useState<string>("");
+  const [isCDL, setIsCDL] = useState(false);
+  const [canEditReview, setCanEditReview] = useState(false);
   const [assignedUser, setAssignedUser]           = useState<AssignedUser | null>(null);
   const [createdByUser, setCreatedByUser]         = useState<CreatedByUser | null>(null);
   const [loading, setLoading]           = useState(true);
@@ -1873,15 +1887,17 @@ function DetailContent() {
       setReq(reqData);
       setStatusUpdates(reqJson.status_updates ?? []);
 
-      let currentUserData: { name: string; role: string; phone: string | null; darkstore_name: string | null } | null = null;
+      let currentUserData: { name: string; role: string; isCDL: boolean; phone: string | null; darkstore_name: string | null } | null = null;
       if (userRes?.ok) {
         const userJson = await userRes.json();
         currentUserData = userJson.data ?? null;
         setUserName(currentUserData?.name ?? `User ${userId}`);
         setUserRole(currentUserData?.role ?? "");
+        setIsCDL(currentUserData?.role === "bijnisBuyer" && currentUserData?.isCDL === true);
       } else {
         setUserName(`User ${userId}`);
         setUserRole("");
+        setIsCDL(false);
       }
 
       // Fetch assignee details (shown to creator — "by me" context)
@@ -1995,8 +2011,11 @@ function DetailContent() {
   }
 
   const title    = req.label_name ?? req.category_name ?? "Untitled";
+  const requiresCDLReview = ["NEW_LABEL", "NEW_VARIETY"].includes(req.type);
+  const reviewEditMode = isCDL && requiresCDLReview && req.status === "PENDING_CDL_REVIEW" && (req.cdl_user_id === userId || canEditReview);
   const tabParam = searchParams.get("tab");
-  const backUrl  = `/?userId=${userId}${tabParam ? `&tab=${tabParam}` : ""}`;
+  const filterParam = searchParams.get("filter");
+  const backUrl  = searchParams.get("from") === "cdl" ? `/cdl?userId=${userId}` : `/?userId=${userId}${tabParam ? `&tab=${tabParam}` : ""}${filterParam ? `&filter=${encodeURIComponent(filterParam)}` : ""}`;
   const comments = mergeWithStatusUpdates(flattenComments(req.comment_log), statusUpdates);
 
   // Red dot: last real (non-system) comment is from someone other than the current user
@@ -2070,7 +2089,19 @@ function DetailContent() {
       {/* Body */}
       {activeTab === "requirement" ? (
         <div className="flex-1 px-4 py-5 flex flex-col gap-4 pb-24">
+          {req.status === "PENDING_CDL_REVIEW" && !reviewEditMode && (
+            <div className="rounded-2xl bg-amber-50 p-4 text-sm text-amber-800">
+              Awaiting CDL review.{!req.cdl_user_id && " No CDL is currently allocated; the routing mapping needs to be completed."}
+            </div>
+          )}
+          {req.status === "CDL_REJECTED" && (
+            <div className="rounded-2xl bg-red-50 p-4 text-sm text-red-800">
+              <p className="font-semibold">Rejected by CDL</p><p className="mt-1 whitespace-pre-wrap">{req.cdl_rejection_reason}</p>
+            </div>
+          )}
+          {isCDL && requiresCDLReview && req.status === "PENDING_CDL_REVIEW" && <CDLReview key={req.updated_at} requirement={req} userId={userId} creatorName={createdByUser?.name ?? `User ${req.created_by}`} onComplete={fetchReq} onEditingChange={setCanEditReview} />}
 
+          {!reviewEditMode && <>
           {/* Collapsible Overview */}
           <CollapsibleOverview
             req={req}
@@ -2104,7 +2135,7 @@ function DetailContent() {
               <div className="flex flex-col gap-0.5">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs text-gray-400">Category</span>
-                  {userRole === "bijnisBuyer" && (
+                  {userRole === "bijnisBuyer" && !["DRAFT", "PENDING_CDL_REVIEW", "CDL_REJECTED"].includes(req.status) && (
                     <button
                       onClick={() => setShowCategorySheet(true)}
                       className="text-gray-300 hover:text-green-600 transition-colors"
@@ -2211,6 +2242,7 @@ function DetailContent() {
             </Section>
           )}
 
+          </>}
         </div>
       ) : (
         <div className="flex-1 flex flex-col min-h-0 px-4 py-4">

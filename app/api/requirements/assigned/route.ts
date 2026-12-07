@@ -1,5 +1,5 @@
 // GET /api/requirements/assigned?userId=X
-// Returns requirements assigned to the given user,
+// Returns supply assignments and, for eligible CDLs, pending review assignments,
 // excluding DRAFT status only (COMPLETED is included for "Req for me" closed filter).
 // Includes creator info (name, darkstore_name) via users FK join.
 
@@ -7,12 +7,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 
 export async function GET(req: NextRequest) {
-  const userId = req.nextUrl.searchParams.get("userId");
-  if (!userId) {
-    return NextResponse.json({ error: "userId is required" }, { status: 400 });
+  const userId = Number(req.nextUrl.searchParams.get("userId"));
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return NextResponse.json({ error: "Valid userId is required" }, { status: 400 });
   }
 
-  const { data, error } = await supabaseAdmin
+  const { data: user, error: userError } = await supabaseAdmin.from("users")
+    .select("role,isCDL").eq("id", userId).single();
+  if (userError) return NextResponse.json({ error: userError.message }, { status: userError.code === "PGRST116" ? 404 : 500 });
+
+  let query = supabaseAdmin
     .from("requirements")
     .select(`
       id, type, status, label_name, label_id, is_generic,
@@ -21,8 +25,11 @@ export async function GET(req: NextRequest) {
       assigned_to_user_id, assigned_date, created_by, products_suggested_count, parent_requirement_id,
       requirement_products ( id, product_id, product_name, notes ),
       creator:users!requirements_created_by_fkey ( name, darkstore_name )
-    `)
-    .eq("assigned_to_user_id", userId)
+    `);
+  query = user.role === "bijnisBuyer" && user.isCDL
+    ? query.or(`assigned_to_user_id.eq.${userId},and(cdl_user_id.eq.${userId},status.eq.PENDING_CDL_REVIEW,type.in.(NEW_LABEL,NEW_VARIETY))`)
+    : query.eq("assigned_to_user_id", userId);
+  const { data, error } = await query
     .neq("status", "DRAFT")
     .order("created_at", { ascending: false });
 

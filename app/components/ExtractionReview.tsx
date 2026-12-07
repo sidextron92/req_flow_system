@@ -89,12 +89,17 @@ export default function ExtractionReview({
   const [editedProductTexts, setEditedProductTexts]   = useState<Record<string, string>>({});
   // Extraction snapshot to save after fuzzy confirm
   const pendingExtractionRef = useRef<Record<string, unknown> | null>(null);
+  const lastSaveAttemptRef = useRef<{
+    extraction: Record<string, unknown>;
+    buyerId?: string | null;
+    supplyTlId?: string | null;
+  } | null>(null);
 
   const chatBottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatMessages]);
+  }, [chatMessages, saveError, isSaving, isFuzzyChecking]);
 
   // Eager fuzzy-match prefetch so the summary CTA is honest
   useEffect(() => {
@@ -164,6 +169,7 @@ export default function ExtractionReview({
     bijnis_buyer_id?: string | null,
     supply_tl_id?: string | null,
   ): Promise<boolean> {
+    lastSaveAttemptRef.current = { extraction: finalExtraction, buyerId: bijnis_buyer_id, supplyTlId: supply_tl_id };
     setIsSaving(true);
     setSaveError(null);
 
@@ -220,6 +226,13 @@ export default function ExtractionReview({
     } finally {
       setIsSaving(false);
     }
+  }
+
+  async function retrySave() {
+    const attempt = lastSaveAttemptRef.current;
+    if (!attempt || isSaving || isFuzzyChecking) return;
+    const ok = await saveRequirement(attempt.extraction, attempt.buyerId, attempt.supplyTlId);
+    if (ok) { setView("success"); onSaved(); }
   }
 
   // ── Fuzzy match helpers ────────────────────────────────────
@@ -467,7 +480,7 @@ export default function ExtractionReview({
   // ── Chat: user sends a message ─────────────────────────────
   async function handleChatSend() {
     const userText = chatInput.trim();
-    if (!userText || isFilling || !extraction) return;
+    if (!userText || isFilling || isSaving || isFuzzyChecking || !extraction) return;
 
     setChatInput("");
     setFillError(null);
@@ -670,7 +683,7 @@ export default function ExtractionReview({
 
   // ── Category pill selected ─────────────────────────────────
   async function handleCategoryPillSelect(cat: string) {
-    if (isFilling || !extraction) return;
+    if (isFilling || isSaving || isFuzzyChecking || !extraction) return;
     setChatMessages((prev) => [...prev, { role: "user", text: cat }]);
     setIsFilling(true);
 
@@ -828,7 +841,7 @@ export default function ExtractionReview({
             </div>
             <p className="text-lg font-semibold text-gray-900 text-center">All details submitted!</p>
             <p className="text-sm text-gray-500 text-center">
-              Your requirement has been saved and is now open for processing.
+              Your requirement has been submitted for CDL review.
             </p>
             {typeCorrectionMsg && (
               <div className="w-full flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800">
@@ -1063,6 +1076,7 @@ export default function ExtractionReview({
               </div>
               <button
                 onClick={() => setView("extraction")}
+                disabled={isSaving || isFuzzyChecking}
                 className="text-xs text-green-600 font-semibold px-2 py-1"
               >
                 ← Back
@@ -1128,6 +1142,23 @@ export default function ExtractionReview({
                 <p className="text-xs text-red-500 text-center">{fillError}</p>
               )}
 
+              {(isFuzzyChecking || isSaving) && (
+                <p role="status" className="text-xs text-gray-500 text-center">
+                  {isFuzzyChecking ? "Checking catalog matches…" : "Submitting for CDL review…"}
+                </p>
+              )}
+              {saveError && (
+                <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-3 space-y-2">
+                  <p className="text-sm font-medium text-red-800">Your requirement could not be submitted.</p>
+                  <p className="text-xs text-red-700 break-words">{saveError}</p>
+                  <button onClick={retrySave} disabled={isSaving || isFuzzyChecking}
+                    className="text-sm font-semibold text-red-800 underline disabled:opacity-50">
+                    Retry submission
+                  </button>
+                  <p className="text-xs text-red-700">Your entered details are still here. Use Back if you need to edit them.</p>
+                </div>
+              )}
+
               <div ref={chatBottomRef} />
             </div>
 
@@ -1140,14 +1171,14 @@ export default function ExtractionReview({
                   if (e.key === "Enter" && !e.shiftKey && !isMobile) { e.preventDefault(); handleChatSend(); }
                 }}
                 placeholder={!categoryCheckDone ? "Or type a category name..." : "Type your reply..."}
-                disabled={isFilling}
+                disabled={isFilling || isSaving || isFuzzyChecking}
                 rows={1}
                 className="flex-1 bg-gray-100 rounded-2xl px-4 py-3 text-sm text-gray-800 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-green-500 disabled:opacity-50 resize-none max-h-32 overflow-y-auto"
                 style={{ fieldSizing: "content" } as React.CSSProperties}
               />
               <button
                 onClick={handleChatSend}
-                disabled={isFilling || !chatInput.trim()}
+                disabled={isFilling || isSaving || isFuzzyChecking || !chatInput.trim()}
                 className="w-11 h-11 rounded-full bg-green-600 hover:bg-green-700 active:bg-green-800 disabled:bg-green-300 flex items-center justify-center flex-shrink-0 transition-colors self-end"
                 aria-label="Send"
               >

@@ -58,7 +58,7 @@ export async function PATCH(
   // Fetch current requirement to return old value
   const { data: reqData, error: fetchError } = await supabaseAdmin
     .from("requirements")
-    .select("category_name")
+    .select("category_name, status")
     .eq("id", requirementId)
     .single();
 
@@ -71,11 +71,17 @@ export async function PATCH(
   }
 
   const oldCategory = reqData.category_name;
+  if (["DRAFT", "PENDING_CDL_REVIEW", "CDL_REJECTED"].includes(reqData.status)) {
+    return NextResponse.json({ error: "Category changes during review must use the CDL review form" }, { status: 403 });
+  }
+  const { data: categories } = await supabaseAdmin.from("categories").select("*");
+  const category = categories?.find(c => (c.category_name ?? c.name) === newCategory);
+  if (!category) return NextResponse.json({ error: "Unknown category" }, { status: 400 });
 
   // Apply update — set updated_by so the DB trigger captures it for audit log
   const { error: updateError } = await supabaseAdmin
     .from("requirements")
-    .update({ category_name: newCategory, updated_by: userIdNum })
+    .update({ category_name: newCategory, category_id: category.id, updated_by: userIdNum })
     .eq("id", requirementId);
 
   if (updateError) {

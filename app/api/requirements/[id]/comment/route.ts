@@ -21,6 +21,12 @@ export async function POST(
   }
 
   const { userId, name, comment, attachments } = body;
+  const { data: context } = await supabaseAdmin.from("requirements")
+    .select("created_by,assigned_to_user_id,cdl_user_id,status").eq("id", requirementId).single();
+  if (!context) return NextResponse.json({ error: "Requirement not found" }, { status: 404 });
+  if (context.status === "PENDING_CDL_REVIEW" && userId !== context.created_by && userId !== context.cdl_user_id) {
+    return NextResponse.json({ error: "Only the creator and assigned CDL can discuss a pending review" }, { status: 403 });
+  }
   const hasText        = !!comment?.trim();
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 
@@ -73,15 +79,17 @@ export async function POST(
   (async () => {
     const { data: requirement } = await supabaseAdmin
       .from("requirements")
-      .select("created_by, assigned_to_user_id, label_name, category_name")
+      .select("created_by, assigned_to_user_id, cdl_user_id, status, label_name, category_name")
       .eq("id", requirementId)
       .single();
 
-    if (!requirement?.assigned_to_user_id) return;
+    if (!requirement) return;
+    const counterpart = requirement.status === "PENDING_CDL_REVIEW" ? requirement.cdl_user_id : requirement.assigned_to_user_id;
+    if (!counterpart) return;
 
     const recipientId =
       requirement.created_by === userId
-        ? requirement.assigned_to_user_id
+        ? counterpart
         : requirement.created_by;
 
     if (!recipientId || recipientId === userId) return;
