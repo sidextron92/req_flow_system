@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toDBType } from "@/lib/requirement-type.map";
 import { todayInIndia } from "@/lib/date";
+import { formTextLength } from "@/lib/form-data";
 import ExtractionReview from "./ExtractionReview";
 
 const REQUIREMENT_TYPES = ["Restock", "New Label", "New Variety"] as const;
@@ -440,7 +441,7 @@ export default function RequirementForm({
       formData.append("userId", String(userId));
       formData.append("type", type);
       formData.append("clientImageCount", String(images.length));
-      formData.append("clientNotesLength", String(notes.length));
+      formData.append("clientNotesLength", String(formTextLength(notes)));
       formData.append("notes", notes);
       formData.append("isGeneric", String(isGeneric));
 

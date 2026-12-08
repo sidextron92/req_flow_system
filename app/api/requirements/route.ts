@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin, STORAGE_BUCKET } from "@/lib/supabase";
 import { toDBType } from "@/lib/requirement-type.map";
+import { formTextLength, matchesFormTextLength } from "@/lib/form-data";
 
 const AUDIO_BUCKET = "reqflow_audio";
 const EXTRACTION_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
@@ -84,6 +85,7 @@ export async function POST(req: NextRequest) {
     imageCount: imageFiles.length,
     expectedImageCount,
     notesLength: notesRaw?.length ?? 0,
+    normalizedNotesLength: formTextLength(notesRaw ?? ""),
     expectedNotesLength,
     imageSizes: imageFiles.map((file) => file.size),
     imageTypes: imageFiles.map((file) => file.type),
@@ -100,7 +102,7 @@ export async function POST(req: NextRequest) {
 
   if (
     (expectedImageCount !== null && Number.isInteger(expectedImageCount) && expectedImageCount !== imageFiles.length) ||
-    (expectedNotesLength !== null && Number.isInteger(expectedNotesLength) && expectedNotesLength !== (notesRaw?.length ?? 0))
+    (expectedNotesLength !== null && Number.isInteger(expectedNotesLength) && !matchesFormTextLength(notesRaw ?? "", expectedNotesLength))
   ) {
     console.error("[requirements:create]", JSON.stringify({
       requestId,
@@ -109,6 +111,7 @@ export async function POST(req: NextRequest) {
       receivedImageCount: imageFiles.length,
       expectedNotesLength,
       receivedNotesLength: notesRaw?.length ?? 0,
+      normalizedNotesLength: formTextLength(notesRaw ?? ""),
     }));
     return NextResponse.json(
       { error: `The upload was incomplete. Check your connection and retry. Reference: ${requestId}` },
