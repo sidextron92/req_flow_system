@@ -110,8 +110,7 @@ export default function CDLReview({ requirement: req, userId, creatorName, creat
   const inputClass = "mt-1.5 block w-full min-w-0 rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm text-gray-900 outline-none transition-shadow focus:border-blue-400 focus:ring-2 focus:ring-blue-100";
   return <section className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
     <header className="border-b border-gray-100 bg-gradient-to-br from-blue-50 to-white p-4">
-      <div className="flex items-start gap-3">
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-100 text-blue-700"><EditorIcon name="edit" className="h-5 w-5" /></div>
+      <div>
         <div className="min-w-0"><h2 className="font-semibold text-gray-900">Review requirement</h2><p className="mt-1 text-xs leading-relaxed text-gray-500">Refine the details before releasing this request to supply.</p></div>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
