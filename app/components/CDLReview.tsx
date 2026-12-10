@@ -51,8 +51,8 @@ function CatalogField({ kind, value, id, onPick, inputId }: {
   </div>;
 }
 
-export default function CDLReview({ requirement: req, userId, creatorName, onComplete, onEditingChange }: {
-  requirement: ReviewRequirement; userId: number; creatorName: string; onComplete: () => void;
+export default function CDLReview({ requirement: req, userId, creatorName, creatorPhone, onComplete, onEditingChange }: {
+  requirement: ReviewRequirement; userId: number; creatorName: string; creatorPhone: string | null; onComplete: () => void;
   onEditingChange: (editing: boolean) => void;
 }) {
   const [allowed, setAllowed] = useState(false);
@@ -118,7 +118,13 @@ export default function CDLReview({ requirement: req, userId, creatorName, onCom
         <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-100 bg-white px-2.5 py-1 text-xs font-semibold text-blue-700"><EditorIcon name="tag" className="h-3.5 w-3.5" />{{ RESTOCK: "Restock", NEW_VARIETY: "New Variety", NEW_LABEL: "New Label" }[req.type] ?? req.type}</span>
         {req.cdl_name && <span className="text-xs text-gray-500">CDL · <span className="font-medium text-gray-700">{req.cdl_name}</span></span>}
       </div>
-      <p className="mt-3 text-xs text-gray-500">Created by · <span className="font-semibold text-gray-800">{creatorName}</span></p>
+      <div className="mt-3 flex items-center gap-2 text-xs text-gray-500">
+        <p>Created by · <span className="font-semibold text-gray-800">{creatorName}</span></p>
+        {creatorPhone?.trim() && <a href={`tel:${creatorPhone.trim()}`} aria-label={`Call ${creatorName}`} title={`Call ${creatorName}`}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-blue-50 text-blue-600 transition-colors hover:bg-blue-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600">
+          <EditorIcon name="phone" className="h-4 w-4" />
+        </a>}
+      </div>
     </header>
     <fieldset disabled={busy} className="divide-y divide-gray-100 disabled:opacity-60">
       <div className="space-y-4 p-4">

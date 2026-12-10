@@ -2099,7 +2099,7 @@ function DetailContent() {
               <p className="font-semibold">Rejected by CDL</p><p className="mt-1 whitespace-pre-wrap">{req.cdl_rejection_reason}</p>
             </div>
           )}
-          {isCDL && requiresCDLReview && req.status === "PENDING_CDL_REVIEW" && <CDLReview key={req.updated_at} requirement={req} userId={userId} creatorName={createdByUser?.name ?? `User ${req.created_by}`} onComplete={fetchReq} onEditingChange={setCanEditReview} />}
+          {isCDL && requiresCDLReview && req.status === "PENDING_CDL_REVIEW" && <CDLReview key={req.updated_at} requirement={req} userId={userId} creatorName={createdByUser?.name ?? `User ${req.created_by}`} creatorPhone={createdByUser?.phone ?? null} onComplete={fetchReq} onEditingChange={setCanEditReview} />}
 
           {!reviewEditMode && <>
           {/* Collapsible Overview */}
