@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { toDBType } from "@/lib/requirement-type.map";
 import { todayInIndia } from "@/lib/date";
 import { formTextLength } from "@/lib/form-data";
+import { createRequirement, RequirementUploadError } from "@/lib/requirement-upload";
 import ExtractionReview from "./ExtractionReview";
 
 const REQUIREMENT_TYPES = ["Restock", "New Label", "New Variety"] as const;
@@ -342,6 +343,9 @@ export default function RequirementForm({
 
     setIsSubmitting(true);
     let requirementId: string;
+    const requestId = typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
     try {
       const formData = new FormData();
@@ -379,18 +383,8 @@ export default function RequirementForm({
         formData.append("voiceNote", voiceFile);
       }
 
-      const res = await fetch("/api/requirements", {
-        method: "POST",
-        body: formData,
-      });
-
-      const json = await res.json();
-      if (!res.ok) {
-        setSubmitError(json.error ?? "Submission failed. Please try again.");
-        return;
-      }
-
-      requirementId = json.data.id;
+      const created = await createRequirement(formData, requestId);
+      requirementId = created.id;
 
       // RESTOCK finalization validates catalog selections and releases directly to supply.
       const bijnisBuyerId = selectedProducts.find((p) => p.bijnis_buyer_id)?.bijnis_buyer_id ?? null;
@@ -421,8 +415,8 @@ export default function RequirementForm({
       onSubmitSuccess();
       resetAll();
       onClose();
-    } catch {
-      setSubmitError("Network error — please try again.");
+    } catch (error) {
+      setSubmitError(error instanceof RequirementUploadError ? error.message : `Network error — please try again. Reference: ${requestId}`);
     } finally {
       setIsSubmitting(false);
     }
@@ -457,44 +451,19 @@ export default function RequirementForm({
         formData.append("voiceNote", voiceFile);
       }
 
-      const res = await fetch("/api/requirements", {
-        method: "POST",
-        headers: { "X-ReqFlow-Request-ID": requestId },
-        body: formData,
-      });
-
-      const responseText = await res.text();
-      let json: { error?: string; data?: { id?: string; storage_paths?: string[] } } = {};
-      try {
-        json = responseText ? JSON.parse(responseText) : {};
-      } catch {
-        // Vercel may return an HTML response for edge-level failures such as oversized requests.
-      }
-
-      if (!res.ok) {
-        setSubmitError(json.error ?? `Upload failed (${res.status}). Reference: ${requestId}`);
-        return;
-      }
-
-      if (!json.data?.id) {
-        setSubmitError(`Server returned an invalid response. Reference: ${requestId}`);
-        return;
-      }
-
-      requirementId = json.data.id;
-      storagePaths  = json.data.storage_paths ?? [];
-      onSubmitSuccess();
+      const created = await createRequirement(formData, requestId);
+      requirementId = created.id;
+      storagePaths = created.storage_paths;
     } catch (error) {
       console.error("Requirement upload failed", { requestId, error });
-      const reason = navigator.onLine
-        ? "The server could not be reached. Please retry."
-        : "Your device is offline. Reconnect and retry.";
-      setSubmitError(`${reason} Reference: ${requestId}`);
+      setSubmitError(error instanceof RequirementUploadError ? error.message
+        : `The upload could not be prepared. Please reselect your attachments and retry. Reference: ${requestId}`);
       return;
     } finally {
       setIsSubmitting(false);
     }
 
+    onSubmitSuccess();
     // ── Step 2: Run AI extraction ──────────────────────────────
     setIsExtracting(true);
     try {

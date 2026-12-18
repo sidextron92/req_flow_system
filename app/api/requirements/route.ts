@@ -42,6 +42,15 @@ export async function POST(req: NextRequest) {
   const log = (event: string, details: Record<string, unknown> = {}) => {
     console.info("[requirements:create]", JSON.stringify({ requestId, event, ...details }));
   };
+  const fail = (event: string, message: string, status: number, details: Record<string, unknown> = {}) => {
+    console.error("[requirements:create]", JSON.stringify({
+      requestId, event, status, durationMs: Date.now() - startedAt, ...details,
+    }));
+    return NextResponse.json(
+      { error: `${message} Reference: ${requestId}`, request_id: requestId },
+      { status }
+    );
+  };
 
   log("request_received", {
     contentLength: req.headers.get("content-length"),
@@ -96,8 +105,8 @@ export async function POST(req: NextRequest) {
   const products: { product_id?: string; product_name: string; notes?: string }[] =
     productsRaw ? JSON.parse(productsRaw) : [];
 
-  if (!userId || !typeRaw) {
-    return NextResponse.json({ error: "userId and type are required" }, { status: 400 });
+  if (typeof userId !== "string" || !/^[1-9]\d*$/.test(userId) || !typeRaw) {
+    return fail("invalid_creation_fields", "A valid userId and type are required. Please reopen your Req Flow link.", 400);
   }
 
   if (
@@ -130,8 +139,19 @@ export async function POST(req: NextRequest) {
   }
 
   const { data: creator, error: creatorError } = await supabaseAdmin.from("users")
-    .select("role").eq("id", userId).single();
-  if (creatorError) return NextResponse.json({ error: creatorError.message }, { status: creatorError.code === "PGRST116" ? 404 : 500 });
+    .select("role").eq("id", userId).maybeSingle();
+  if (creatorError) {
+    return fail("creator_lookup_failed", "Unable to verify your user account. Please try again.", 500, {
+      userId,
+      code: creatorError.code,
+      error: creatorError.message,
+      details: creatorError.details,
+      hint: creatorError.hint,
+    });
+  }
+  if (!creator) {
+    return fail("creator_not_found", "Your user account was not found. Please ask your administrator to check the user ID in your Req Flow link.", 404, { userId });
+  }
   if (creator.role === "bijnisTrader") {
     const hasNotes = typeof notesRaw === "string" && notesRaw.trim().length > 0;
     const hasImage = imageFiles.some(file => file instanceof File && file.size > 0 && EXTRACTION_IMAGE_TYPES.has(file.type));
@@ -229,7 +249,9 @@ export async function POST(req: NextRequest) {
       .upload(voiceStoragePath, buffer, { contentType: voiceNoteFile.type, upsert: false });
 
     if (voiceUploadError) {
-      return NextResponse.json({ error: `Voice note upload failed: ${voiceUploadError.message}` }, { status: 500 });
+      return fail("voice_upload_failed", "Voice note upload failed. Please try again.", 500, {
+        userId, error: voiceUploadError.message,
+      });
     }
 
     const { data: voiceUrlData } = supabaseAdmin.storage
@@ -268,12 +290,14 @@ export async function POST(req: NextRequest) {
     .single();
 
   if (reqError) {
-    console.error("[requirements:create]", JSON.stringify({
-      requestId,
-      event: "requirement_insert_failed",
+    return fail("requirement_insert_failed", "Unable to save your requirement. Please try again.", 500, {
+      userId,
+      type,
+      code: reqError.code,
       error: reqError.message,
-    }));
-    return NextResponse.json({ error: reqError.message }, { status: 500 });
+      details: reqError.details,
+      hint: reqError.hint,
+    });
   }
 
   const requirementId = req_.id;
@@ -292,13 +316,14 @@ export async function POST(req: NextRequest) {
       .insert(rows);
 
     if (prodError) {
-      console.error("[requirements:create]", JSON.stringify({
-        requestId,
-        event: "products_insert_failed",
+      return fail("products_insert_failed", "Unable to save the requirement products. Please try again.", 500, {
+        userId,
         requirementId,
+        code: prodError.code,
         error: prodError.message,
-      }));
-      return NextResponse.json({ error: prodError.message }, { status: 500 });
+        details: prodError.details,
+        hint: prodError.hint,
+      });
     }
   }
 
